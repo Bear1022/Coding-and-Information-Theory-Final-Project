@@ -1,0 +1,19 @@
+{
+  "img_dir": "data\\negative_images\\val2017",
+  "seed": 42,
+  "n_scanned": 5000,
+  "n_clean": 4999,
+  "n_flagged_excluded": 1,
+  "flagged_details": [
+    {
+      "image": "000000532481.jpg",
+      "detections": [
+        {
+          "tag_id": 352,
+          "hamming": 2,
+          "margin": 1.422612190246582
+        }
+      ]
+    }
+  ]
+}

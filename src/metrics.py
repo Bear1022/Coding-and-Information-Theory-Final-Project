@@ -127,3 +127,116 @@ def mcnemar_paired_comparison(
         "fer_diff_ci_lo": float(ci_lo),
         "fer_diff_ci_hi": float(ci_hi),
     }
+def compute_far_triad(
+    accepted_flags: np.ndarray,
+    quad_image_ids: np.ndarray,
+    all_neg_image_ids: list[str] | np.ndarray,
+) -> dict[str, float | int]:
+    """Compute all three V2.4 false-accept metrics strictly conditioned on the candidate proposer.
+
+    Metrics:
+        - micro_per_quad_far:           total FP / total proposed quads
+        - macro_per_image_far_all:      mean over ALL negative images (0-quad images contribute 0.0)
+        - macro_per_image_far_nonempty: mean over negative images that produced >= 1 proposed quad
+        - per_image_any_fa_rate:        fraction of ALL negative images having >= 1 false accept
+    """
+    acc = np.asarray(accepted_flags, dtype=bool)
+    q_imgs = np.asarray(quad_image_ids)
+    all_imgs = np.asarray(all_neg_image_ids)
+    if acc.size != q_imgs.size:
+        raise ValueError(f"Length mismatch: accepted={acc.size}, quad_image_ids={q_imgs.size}")
+
+    img_to_idx = {img_id: i for i, img_id in enumerate(all_imgs.tolist())}
+    n_imgs = all_imgs.size
+    n_quads_per_img = np.zeros(n_imgs, dtype=np.int64)
+    n_fp_per_img = np.zeros(n_imgs, dtype=np.int64)
+
+    for is_fp, img_id in zip(acc.tolist(), q_imgs.tolist()):
+        if img_id not in img_to_idx:
+            raise ValueError(f"quad_image_id {img_id!r} not found in all_neg_image_ids")
+        idx = img_to_idx[img_id]
+        n_quads_per_img[idx] += 1
+        if is_fp:
+            n_fp_per_img[idx] += 1
+
+    total_quads = int(n_quads_per_img.sum())
+    total_fp = int(n_fp_per_img.sum())
+    nonempty = n_quads_per_img > 0
+    n_nonempty = int(nonempty.sum())
+
+    micro_far = float(total_fp / total_quads) if total_quads > 0 else 0.0
+    per_img_rates_all = np.where(nonempty, n_fp_per_img / np.maximum(n_quads_per_img, 1), 0.0)
+    macro_all = float(per_img_rates_all.mean()) if n_imgs > 0 else 0.0
+    macro_nonempty = float(per_img_rates_all[nonempty].mean()) if n_nonempty > 0 else 0.0
+    any_fa_rate = float(np.mean(n_fp_per_img > 0)) if n_imgs > 0 else 0.0
+
+    # Exact independent-trial 95% upper bound when total_fp == 0 (explicit caveat: assumes i.i.d. quads!)
+    indep_zero_upper = float(1.0 - (0.05 ** (1.0 / total_quads))) if (total_fp == 0 and total_quads > 0) else float("nan")
+
+    return {
+        "n_neg_images": n_imgs,
+        "n_nonempty_images": n_nonempty,
+        "n_total_quads": total_quads,
+        "n_total_fp": total_fp,
+        "micro_per_quad_far": micro_far,
+        "macro_per_image_far_all": macro_all,
+        "macro_per_image_far_nonempty": macro_nonempty,
+        "per_image_any_fa_rate": any_fa_rate,
+        "indep_zero_fp_upper95_caveat": indep_zero_upper,
+    }
+
+
+def image_level_cluster_bootstrap(
+    accepted_flags: np.ndarray,
+    quad_image_ids: np.ndarray,
+    all_neg_image_ids: list[str] | np.ndarray,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, tuple[float, float]]:
+    """Image-level cluster bootstrap 95% CIs (resamples whole images, preserving within-image quad correlation)."""
+    acc = np.asarray(accepted_flags, dtype=bool)
+    q_imgs = np.asarray(quad_image_ids)
+    all_imgs = np.asarray(all_neg_image_ids)
+    n_imgs = all_imgs.size
+    if n_imgs == 0:
+        raise ValueError("all_neg_image_ids cannot be empty")
+
+    img_to_idx = {img_id: i for i, img_id in enumerate(all_imgs.tolist())}
+    n_quads = np.zeros(n_imgs, dtype=np.float64)
+    n_fp = np.zeros(n_imgs, dtype=np.float64)
+    for is_fp, img_id in zip(acc.tolist(), q_imgs.tolist()):
+        idx = img_to_idx[img_id]
+        n_quads[idx] += 1.0
+        if is_fp:
+            n_fp[idx] += 1.0
+
+    nonempty = n_quads > 0
+    rates_all = np.where(nonempty, n_fp / np.maximum(n_quads, 1.0), 0.0)
+    any_fa = (n_fp > 0).astype(np.float64)
+
+    rng = np.random.default_rng(seed)
+    boot_idx = rng.integers(0, n_imgs, size=(n_boot, n_imgs))
+
+    b_quads = n_quads[boot_idx]
+    b_fp = n_fp[boot_idx]
+    b_rates = rates_all[boot_idx]
+    b_nonempty = nonempty[boot_idx]
+    b_any = any_fa[boot_idx]
+
+    sum_q = b_quads.sum(axis=1)
+    micro_samples = np.where(sum_q > 0, b_fp.sum(axis=1) / np.maximum(sum_q, 1.0), 0.0)
+    macro_all_samples = b_rates.mean(axis=1)
+    cnt_ne = b_nonempty.sum(axis=1)
+    macro_ne_samples = np.where(cnt_ne > 0, (b_rates * b_nonempty).sum(axis=1) / np.maximum(cnt_ne, 1.0), 0.0)
+    any_fa_samples = b_any.mean(axis=1)
+
+    def ci95(arr: np.ndarray) -> tuple[float, float]:
+        lo, hi = np.percentile(arr, [2.5, 97.5])
+        return float(lo), float(hi)
+
+    return {
+        "micro_per_quad_far_ci95": ci95(micro_samples),
+        "macro_per_image_far_all_ci95": ci95(macro_all_samples),
+        "macro_per_image_far_nonempty_ci95": ci95(macro_ne_samples),
+        "per_image_any_fa_rate_ci95": ci95(any_fa_samples),
+    }
