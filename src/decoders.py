@@ -210,3 +210,39 @@ def decode_model1_weighted_hamming(
         second_score=second_score,
         n_ties=n_ties,
     )
+def decode_weighted_hamming_custom(
+    cb: Tag36h11Codebook,
+    Y: np.ndarray,
+    mu0: float | np.ndarray,
+    mu1: float | np.ndarray,
+    weights: np.ndarray,
+    rng: np.random.Generator | None = None,
+) -> DecodeBatchResult:
+    """Weighted Hamming decoder with arbitrary non-negative per-bit weights (e.g., Model 3b: w_j = 1/sigma_j^2).
+
+    Minimizes:
+        D_w(c) = sum_j w_j * 1[v_hat_j != c_j]
+    """
+    Y_f, mu0_arr, mu1_arr = _broadcast_params(Y, mu0, mu1)
+    w = np.broadcast_to(np.asarray(weights, dtype=np.float64), Y_f.shape)
+    if np.any(w < 0.0):
+        raise ValueError("weights must be non-negative")
+
+    tau = 0.5 * (mu0_arr + mu1_arr)
+    v_hat = (Y_f >= tau).astype(np.float64)
+
+    hyp_bin = cb.hyp_bits.astype(np.float64)
+    base_cost = (w * v_hat).sum(axis=1, keepdims=True)
+    delta_cost = w * (1.0 - 2.0 * v_hat)
+    scores = base_cost + delta_cost @ hyp_bin.T
+
+    best_idx, best_score, second_score, n_ties = _select_top2_min(scores, rng=rng, tie_atol=1e-12)
+    accepted = np.ones(Y_f.shape[0], dtype=bool)
+
+    return DecodeBatchResult(
+        accepted=accepted,
+        pred_hyp_idx=best_idx,
+        best_score=best_score,
+        second_score=second_score,
+        n_ties=n_ties,
+    )
